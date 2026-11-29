@@ -9,6 +9,7 @@ import dev.overlook.analytics.Results.Chart;
 import dev.overlook.analytics.Results.Limits;
 import dev.overlook.analytics.Results.Line;
 import dev.overlook.analytics.Results.Overview;
+import dev.overlook.analytics.Results.OverviewChart;
 import dev.overlook.analytics.Results.ProjectRow;
 import dev.overlook.analytics.Results.RangeInfo;
 import dev.overlook.analytics.Results.Timeseries;
@@ -405,6 +406,26 @@ public final class AnalyticsService implements AutoCloseable {
         Instant fetchedAt = used.stream().map(Cached::fetchedAt).min(Comparator.naturalOrder()).orElse(clock.instant());
         return new Overview(scope, RangeInfo.of(range), production, new Cards(pvCard, evCard, visCard), rows,
                 new Chart(buckets, openIndex, lines), warnings, fetchedAt, stale);
+    }
+
+    /**
+     * Só a série de page views por projeto, numa única consulta: sem cartões, comparação nem
+     * ranking. O gráfico usa para trocar dias por horas ao aproximar.
+     */
+    public OverviewChart overviewChart(String scope, TimeRange range, boolean production) {
+        requireRetention(scope, range);
+        Capabilities caps = capabilities(scope);
+        int limit = Math.max(10, Math.min(100, projects(scope).size()));
+        SeriesResult pv = series(query(scope, caps.pageViewMetric(), null, List.of(caps.projectDimension()), range,
+                production, null, limit));
+        List<Instant> buckets = range.buckets();
+        List<Line> lines = new ArrayList<>();
+        perProjectBuckets(pv.value(), caps.projectDimension(), buckets)
+                .forEach((id, values) -> lines.add(new Line(id, id, boxed(values))));
+        int closedCount = range.closedBuckets();
+        Integer openIndex = closedCount < buckets.size() ? closedCount : null;
+        return new OverviewChart(scope, RangeInfo.of(range), production, new Chart(buckets, openIndex, lines),
+                pv.cached().fetchedAt(), pv.cached().stale());
     }
 
     private static ProjectRow projectRow(String id, String name, String url, Map<String, double[]> current,

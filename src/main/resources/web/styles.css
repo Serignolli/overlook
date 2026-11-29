@@ -314,6 +314,9 @@ select:focus-visible, input:focus-visible, button:focus-visible, summary:focus-v
 /* ------------------------------------------------------------- chart */
 
 .chart { width: 100%; min-height: 300px; }
+.chart-zoomable { border-radius: 8px; outline: none; }
+.chart-zoomable:focus-visible,
+.chart-zoomable:focus-within { box-shadow: 0 0 0 2px var(--border); }
 .legend { display: flex; flex-wrap: wrap; gap: 6px 16px; margin-top: 10px; font-size: 12px; }
 .legend-item { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); }
 .legend-swatch { width: 10px; height: 10px; border-radius: 3px; display: inline-block; }
@@ -336,6 +339,32 @@ select:focus-visible, input:focus-visible, button:focus-visible, summary:focus-v
 .chart-tip-row { display: flex; align-items: center; gap: 6px; }
 .chart-tip-row span:nth-child(2) { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .chart-tip-row strong { font-variant-numeric: tabular-nums; font-weight: 600; }
+.chart-dot {
+  position: absolute;
+  z-index: 3;
+  width: 10px;
+  height: 10px;
+  margin: -5px 0 0 -5px;
+  border: 2px solid;
+  border-radius: 50%;
+  background: var(--surface);
+  box-sizing: border-box;
+  pointer-events: none;
+}
+.chart-dot[hidden] { display: none; }
+.chart-unit {
+  position: absolute;
+  left: 8px;
+  top: 6px;
+  z-index: 4;
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: var(--surface, var(--bg));
+  font-size: 11px;
+  color: var(--muted);
+  pointer-events: none;
+  transition: opacity 120ms linear;
+}
 
 /* ------------------------------------------------------------- tables */
 

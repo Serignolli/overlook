@@ -42,6 +42,7 @@ public final class ApiRoutes {
         app.get("/api/history", this::historyStats);
         app.delete("/api/history", this::clearHistory);
         app.get("/api/overview", this::overview);
+        app.get("/api/overview/chart", this::overviewChart);
         app.get("/api/projects/{id}/breakdown", this::breakdown);
         app.get("/api/projects/{id}/timeseries", this::timeseries);
         app.get("/api/settings", this::getSettings);
@@ -92,6 +93,10 @@ public final class ApiRoutes {
 
     private void overview(Context ctx) {
         ctx.json(service.overview(scope(ctx), range(ctx), production(ctx)));
+    }
+
+    private void overviewChart(Context ctx) {
+        ctx.json(service.overviewChart(scope(ctx), range(ctx), production(ctx)));
     }
 
     private void breakdown(Context ctx) {

@@ -539,8 +539,18 @@ function renderOverviewChart(data, selected) {
   }
   const colors = lines.map((l, i) => (l.id === '_others' ? OTHERS_COLOR : palette()[i]));
   container.replaceChildren();
+  // horas do mesmo recorte: uma consulta por bloco, com todos os projetos; "Outros" é o resto
+  const topIds = new Set(data.chart.lines.map((l) => l.id).filter((id) => id !== '_others'));
+  const loadHours = async (since, until) => {
+    const res = await api(`/api/overview/chart?${hourParams(since, until)}`);
+    const byId = new Map(res.chart.lines.map((l) => [l.id, l.values]));
+    const zeros = res.chart.buckets.map(() => 0);
+    const others = res.chart.lines.filter((l) => !topIds.has(l.id))
+      .reduce((acc, l) => acc.map((v, i) => v + (l.values[i] || 0)), zeros);
+    return { buckets: res.chart.buckets, values: lines.map((l) => (l.id === '_others' ? others : byId.get(l.id) || zeros)) };
+  };
   drawChart(container, data.chart.buckets, lines.map((l) => ({ name: l.name, values: l.values })), colors,
-    data.chart.openBucketIndex, data.range.granularity);
+    data.chart.openBucketIndex, data.range.granularity, false, loadHours);
   legend.replaceChildren(...lines.map((l, i) =>
     el('span', { class: 'legend-item' }, swatch(colors[i]), l.name)));
   if (data.chart.openBucketIndex != null) {
@@ -554,7 +564,20 @@ function renderOverviewChart(data, selected) {
 }
 
 function zoomHint(granularity) {
-  return granularity === '1h' ? 'arraste para aproximar, duplo clique para voltar' : 'arraste sobre os dias para ver por hora';
+  return granularity === '1h'
+    ? 'role o mouse sobre o gráfico ou arraste para aproximar, duplo clique para voltar'
+    : 'role o mouse sobre o gráfico para aproximar até as horas, arraste sobre os dias para abrir só eles, duplo clique para voltar';
+}
+
+/** Mesmo escopo e ambiente, num recorte de dias (até 2 dias a Vercel devolve por hora). */
+function hourParams(since, until, extra = {}) {
+  const p = new URLSearchParams();
+  if (state.scope) p.set('scope', state.scope);
+  if (state.env) p.set('env', state.env);
+  p.set('since', since);
+  p.set('until', until);
+  for (const [k, v] of Object.entries(extra)) p.set(k, v);
+  return p.toString();
 }
 
 /** Seleção num gráfico diário: vira um período personalizado só com os dias escolhidos. */
@@ -688,8 +711,12 @@ async function renderProject() {
       chart.replaceChildren(el('div', { class: 'block-empty' }, 'Sem dados de Web Analytics no período. ',
         el('a', { href: ANALYTICS_DOCS, target: '_blank', rel: 'noopener noreferrer', text: 'Como ativar' })));
     } else {
+      const loadHours = async (since, until) => {
+        const res = await api(`${base}/timeseries?${hourParams(since, until, { metric: 'pageViews' })}`);
+        return { buckets: res.buckets.map((b) => b.t), values: [res.buckets.map((b) => b.value)] };
+      };
       drawChart(chart, ts.buckets.map((b) => b.t), [{ name: 'Page views', values: ts.buckets.map((b) => b.value) }],
-        [palette()[0]], openIndex >= 0 ? openIndex : null, ts.range.granularity, true);
+        [palette()[0]], openIndex >= 0 ? openIndex : null, ts.range.granularity, true, loadHours);
       $('#project-chart-note').textContent = `${rangeLabel()} · buckets em UTC${openIndex >= 0 ? ' · último bucket em andamento' : ''} · ${zoomHint(ts.range.granularity)}`;
     }
   } else {
@@ -747,6 +774,9 @@ function breakdownTable(key, data) {
 
 // ------------------------------------------------------------------ gráficos
 
+// contagens são inteiras: a grade pode cair em 0,5, mas só os inteiros ganham rótulo
+const countLabel = (v) => (Number.isInteger(v) ? nfCompact.format(v) : '');
+
 function cssVar(name) {
   return getComputedStyle(document.documentElement).getPropertyValue(name).trim();
 }
@@ -756,9 +786,13 @@ function destroyCharts() {
   charts = [];
 }
 
-function drawChart(container, isoBuckets, series, colors, openIndex, granularity, fill = false) {
+function drawChart(container, isoBuckets, series, colors, openIndex, granularity, fill = false, loadHours = null) {
   const xs = isoBuckets.map((t) => Date.parse(t) / 1000);
   const hourly = granularity === '1h';
+  if (!hourly && loadHours && xs.length > 2) {
+    drawMixedChart(container, xs, series, colors, openIndex, fill, loadHours);
+    return;
+  }
   const step = hourly ? 3600 : 86400;
   const text = cssVar('--muted');
   const grid = cssVar('--border');
@@ -782,7 +816,7 @@ function drawChart(container, isoBuckets, series, colors, openIndex, granularity
         incrs: (hourly ? [1, 2, 3, 6, 12, 24, 48] : [1, 2, 3, 7, 14, 30, 60]).map((n) => n * step),
         values: (u, splits) => splits.map(fmtAxis) },
       { stroke: text, grid: { stroke: grid, width: 1 }, ticks: { show: false }, size: 56,
-        values: (u, splits) => splits.map((v) => nfCompact.format(v)) },
+        values: (u, splits) => splits.map(countLabel) },
     ],
     series: [{ value: (u, v) => (v == null ? '' : fmtX(v)) }, ...series.map((s, i) => ({
       label: s.name,
@@ -814,14 +848,290 @@ function drawChart(container, isoBuckets, series, colors, openIndex, granularity
         zoomToDays(picked[0], picked[picked.length - 1]);
       }],
     },
-    plugins: [tooltipPlugin(series, colors, fmtX, openIndex, xs)],
+    plugins: [tooltipPlugin(series, colors, fmtX, openIndex, xs), wheelZoomPlugin(container, xs, step)],
   };
   const chart = new uPlot(opts, [xs, ...series.map((s) => s.values)], container);
+  keepChart(chart, container);
+}
+
+function keepChart(chart, container, onDestroy = () => {}) {
   charts.push(chart);
   const ro = new ResizeObserver(() => chart.setSize({ width: Math.max(280, container.clientWidth), height: 300 }));
   ro.observe(container);
   const destroy = chart.destroy.bind(chart);
-  chart.destroy = () => { ro.disconnect(); destroy(); };
+  chart.destroy = () => { ro.disconnect(); onDestroy(); destroy(); };
+}
+
+// ------------------------------------------------------------------ dias que viram horas
+
+const HOUR = 3600;
+const DAY = 86400;
+// abaixo de PREFETCH dias visíveis as horas começam a ser buscadas; entre FADE_START e FADE_END
+// a linha diária cede lugar à linha por hora
+const MIX = { prefetchDays: 7, fadeStartDays: 5, fadeEndDays: 2.5, chunkDays: 2 };
+
+const withAlpha = (hex, a) => hex + Math.round(Math.max(0, Math.min(1, a)) * 255).toString(16).padStart(2, '0');
+const isoDay = (ts) => new Date(ts * 1000).toISOString().slice(0, 10);
+
+/**
+ * Gráfico diário que vira por hora ao aproximar, sem trocar o período. As horas vêm em blocos
+ * de 2 dias (o máximo que a Vercel devolve por hora) só para o trecho visível. Na transição as
+ * duas leituras convivem: o total do dia esmaece, a linha por hora aparece e, ao fundo, um
+ * degrau com a média por hora de cada dia liga uma escala à outra.
+ */
+function drawMixedChart(container, days, series, colors, openIndex, fill, loadHours) {
+  const n = series.length;
+  const dayIndex = new Map(days.map((d, i) => [d, i]));
+  const hours = new Map();
+  const chunks = new Map();
+  const firstDay = days[0];
+  const lastDay = days[days.length - 1];
+  const text = cssVar('--muted');
+  const grid = cssVar('--border');
+  const band = cssVar('--open-band');
+  const zoomApi = {};
+  const stepped = uPlot.paths.stepped({ align: 1 });
+  let shown = 0;
+  let target = 0;
+  let frame = 0;
+  let loadTimer = 0;
+  let destroyed = false;
+  let unit;
+  let tip;
+  let dots = [];
+  let chart;
+
+  const nowTs = () => Date.now() / 1000;
+  const hourMode = () => shown >= 0.5;
+  // média por hora do dia; o dia em andamento divide só pelas horas que já passaram
+  const dayAvg = (k, i) => {
+    const v = series[k].values[i];
+    if (v == null) return null;
+    const elapsed = i === openIndex ? Math.max(1, (nowTs() - days[i]) / HOUR) : 24;
+    return v / Math.min(24, elapsed);
+  };
+
+  function buildData() {
+    const xs = [...new Set([...days, ...hours.keys()])].sort((a, b) => a - b);
+    const daily = series.map((s) => xs.map((x) => { const i = dayIndex.get(x); return i == null ? null : s.values[i]; }));
+    const avg = series.map((s, k) => xs.map((x) => {
+      const i = dayIndex.get(Math.floor(x / DAY) * DAY);
+      return i == null ? null : dayAvg(k, i);
+    }));
+    const hourly = series.map((s, k) => xs.map((x) => hours.get(x)?.[k] ?? null));
+    return [xs, ...daily, ...avg, ...hourly];
+  }
+
+  // ---- blocos de horas
+  const chunkSpan = MIX.chunkDays * DAY;
+  const chunkOf = (ts) => Math.floor((Math.max(firstDay, Math.min(lastDay, ts)) - firstDay) / chunkSpan);
+  const visibleChunks = (u) => {
+    const { min, max } = u.scales.x;
+    const list = [];
+    for (let k = chunkOf(min); k <= chunkOf(max - 1); k++) list.push(k);
+    return list;
+  };
+
+  function requestChunks(u) {
+    for (const k of visibleChunks(u)) {
+      if (chunks.has(k)) continue;
+      chunks.set(k, 'loading');
+      const since = firstDay + k * chunkSpan;
+      const until = Math.min(since + chunkSpan - DAY, lastDay);
+      loadHours(isoDay(since), isoDay(until)).then((res) => {
+        if (destroyed) return;
+        res.buckets.forEach((iso, j) => {
+          hours.set(Date.parse(iso) / 1000, res.values.map((vals) => vals[j]));
+        });
+        chunks.set(k, 'done');
+        const { min, max } = u.scales.x;
+        u.setData(buildData(), false);
+        u.setScale('x', { min, max });
+      }).catch(() => {
+        if (destroyed) return;
+        chunks.set(k, 'failed');
+        update(u);
+      });
+    }
+  }
+
+  // ---- quanto da leitura por hora aparece, conforme o zoom e o que já chegou
+  function update(u) {
+    const { min, max } = u.scales.x;
+    const spanDays = (max - min) / DAY;
+    const t = Math.max(0, Math.min(1, (MIX.fadeStartDays - spanDays) / (MIX.fadeStartDays - MIX.fadeEndDays)));
+    const visible = visibleChunks(u);
+    const ready = visible.filter((k) => chunks.get(k) === 'done').length / visible.length;
+    target = t * ready;
+    if (!unit) return;
+    if (spanDays <= MIX.prefetchDays) {
+      clearTimeout(loadTimer);
+      loadTimer = setTimeout(() => !destroyed && requestChunks(u), 150);
+    }
+    const loading = spanDays <= MIX.fadeStartDays && visible.some((k) => chunks.get(k) === 'loading');
+    const failed = spanDays <= MIX.fadeStartDays && visible.some((k) => chunks.get(k) === 'failed');
+    unit.textContent = loading ? 'carregando horas…'
+      : failed ? 'horas indisponíveis neste trecho'
+        : 'por hora · degrau claro: média por hora do dia';
+    unit.classList.toggle('chart-unit-status', loading || failed);
+    animate(u);
+  }
+
+  function animate(u) {
+    if (frame) return;
+    const tick = () => {
+      frame = 0;
+      if (destroyed) return;
+      const before = hourMode();
+      const diff = target - shown;
+      shown = Math.abs(diff) < 0.02 ? target : shown + diff * 0.2;
+      // eixos (escala e marcações) só mudam quando a leitura dominante troca
+      u.redraw(true, before !== hourMode());
+      if (shown !== target) frame = requestAnimationFrame(tick);
+    };
+    frame = requestAnimationFrame(tick);
+  }
+
+  // ---- dica de leitura e tooltip
+  // marca o valor de cada série no instante sob o cursor (dia ou hora, conforme a leitura)
+  function placeDots(u, ts, scale, valueOf) {
+    const x = u.valToPos(ts, 'x');
+    dots.forEach((dot, k) => {
+      const v = valueOf(k);
+      dot.hidden = v == null || x < 0 || x > u.over.clientWidth;
+      if (dot.hidden) return;
+      dot.style.left = `${x}px`;
+      dot.style.top = `${u.valToPos(v, scale)}px`;
+    });
+  }
+
+  function setTip(u, tip) {
+    const left = u.cursor.left;
+    if (left == null || left < 0) {
+      tip.hidden = true;
+      dots.forEach((d) => { d.hidden = true; });
+      return;
+    }
+    const ts = u.posToVal(left, 'x');
+    let title;
+    let rows;
+    if (hourMode()) {
+      const h = Math.floor(ts / HOUR) * HOUR;
+      const vals = hours.get(h);
+      title = `${dayHourFmt.format(new Date(h * 1000))}${h + HOUR > nowTs() ? ' · em andamento' : ''}`;
+      placeDots(u, h, 'h', (k) => (vals ? vals[k] : null));
+      rows = series.map((s, k) => ({ name: s.name, color: colors[k], value: vals ? vals[k] : null }));
+    } else {
+      const d = Math.max(firstDay, Math.min(lastDay, Math.round(ts / DAY) * DAY));
+      const i = dayIndex.get(d);
+      title = `${dayFmt.format(new Date(d * 1000))}${i === openIndex ? ' · em andamento' : ''}`;
+      placeDots(u, d, 'y', (k) => series[k].values[i]);
+      rows = series.map((s, k) => ({ name: s.name, color: colors[k], value: s.values[i] }));
+    }
+    rows.sort((a, b) => (b.value || 0) - (a.value || 0));
+    tip.replaceChildren(el('div', { class: 'chart-tip-title', text: title }),
+      ...rows.map((r) => el('div', { class: 'chart-tip-row' }, swatch(r.color), el('span', { text: r.name }),
+        el('strong', { text: r.value == null ? '–' : fmt(r.value) }))));
+    tip.hidden = false;
+    const flip = left > u.over.clientWidth / 2;
+    tip.style.left = flip ? '' : `${left + 12}px`;
+    tip.style.right = flip ? `${u.over.clientWidth - left + 12}px` : '';
+    tip.style.top = '8px';
+  }
+
+  const dailyAxis = () => !hourMode();
+  const surface = cssVar('--surface');
+  const opts = {
+    width: Math.max(280, container.clientWidth),
+    height: 300,
+    tzDate: (ts) => uPlot.tzDate(new Date(ts * 1e3), 'Etc/UTC'),
+    legend: { show: false },
+    cursor: {
+      points: { show: false },
+      drag: { x: true, y: false, setScale: false },
+      // duplo clique volta ao período inteiro (sem as horas além do último dia)
+      bind: { dblclick: (u) => () => { zoomApi.reset(u); return null; } },
+    },
+    scales: { x: { time: true }, y: {}, h: {} },
+    axes: [
+      { stroke: text, grid: { stroke: grid, width: 1 }, ticks: { stroke: grid }, space: 60,
+        incrs: () => (hourMode() ? [1, 2, 3, 6, 12, 24, 48].map((h) => h * HOUR) : [1, 2, 3, 7, 14, 30, 60].map((d) => d * DAY)),
+        values: (u, splits) => splits.map((ts) => (hourMode() && ts % DAY !== 0 ? hourFmt : dayFmt).format(new Date(ts * 1000))) },
+      { scale: 'y', stroke: text, ticks: { show: false }, grid: { stroke: () => (dailyAxis() ? grid : 'transparent'), width: 1 },
+        size: () => (dailyAxis() ? 56 : 0), values: (u, splits) => splits.map((v) => (dailyAxis() ? countLabel(v) : '')) },
+      { scale: 'h', stroke: text, ticks: { show: false }, grid: { stroke: () => (dailyAxis() ? 'transparent' : grid), width: 1 },
+        size: () => (dailyAxis() ? 0 : 56), values: (u, splits) => splits.map((v) => (dailyAxis() ? '' : countLabel(v))) },
+    ],
+    series: [
+      {},
+      ...series.map((s, i) => ({ label: s.name, scale: 'y', spanGaps: true, width: 2,
+        stroke: () => withAlpha(colors[i], 1 - shown),
+        fill: fill ? () => withAlpha(colors[i], 0.13 * (1 - shown)) : undefined,
+        points: { show: () => shown < 0.95 && days.length <= 31,
+          stroke: () => withAlpha(colors[i], 1 - shown), fill: () => withAlpha(surface, 1 - shown) } })),
+      ...series.map((s, i) => ({ label: `${s.name}: média por hora`, scale: 'h', spanGaps: true, width: 1, paths: stepped,
+        stroke: () => withAlpha(colors[i], 0.45 * shown),
+        fill: fill ? () => withAlpha(colors[i], 0.07 * shown) : undefined,
+        points: { show: false } })),
+      ...series.map((s, i) => ({ label: `${s.name}: por hora`, scale: 'h', spanGaps: false, width: 1.75,
+        stroke: () => withAlpha(colors[i], shown),
+        fill: fill ? () => withAlpha(colors[i], 0.12 * shown) : undefined,
+        // bolinha em cada hora quando ainda dá para distinguir (até 3 dias na tela)
+        points: { show: (u) => shown > 0.05 && (u.scales.x.max - u.scales.x.min) / HOUR <= 72,
+          stroke: () => withAlpha(colors[i], shown), fill: () => withAlpha(surface, shown) } })),
+    ],
+    hooks: {
+      init: [(u) => {
+        unit = el('div', { class: 'chart-unit' });
+        unit.style.opacity = 0;
+        tip = el('div', { class: 'chart-tip' });
+        tip.hidden = true;
+        dots = colors.map((c) => {
+          const dot = el('div', { class: 'chart-dot' });
+          dot.style.borderColor = c;
+          dot.hidden = true;
+          return dot;
+        });
+        u.over.append(unit, ...dots, tip);
+      }],
+      setCursor: [(u) => tip && setTip(u, tip)],
+      drawClear: [(u) => {
+        if (openIndex == null) return;
+        const x0 = u.valToPos(days[openIndex] - (hourMode() ? 0 : DAY / 2), 'x', true);
+        const x1 = u.bbox.left + u.bbox.width;
+        const start = Math.max(u.bbox.left, x0);
+        if (start >= x1) return;
+        const { ctx } = u;
+        ctx.save();
+        ctx.fillStyle = band;
+        ctx.fillRect(start, u.bbox.top, x1 - start, u.bbox.height);
+        ctx.restore();
+      }],
+      draw: [() => { if (unit) unit.style.opacity = unit.classList.contains('chart-unit-status') ? 1 : shown; }],
+      setScale: [(u, key) => { if (key === 'x') update(u); }],
+      setSelect: [(u) => {
+        if (u.select.width < 4) return;
+        const lo = u.posToVal(u.select.left, 'x');
+        const hi = u.posToVal(u.select.left + u.select.width, 'x');
+        u.setSelect({ left: 0, width: 0, top: 0, height: 0 }, false);
+        if (hourMode()) {
+          // já lendo por hora: aproxima no lugar
+          zoomApi.apply(u, lo, hi);
+          return;
+        }
+        let picked = days.filter((x) => x >= lo - DAY / 2 && x <= hi);
+        if (!picked.length) picked = [days.reduce((a, b) => (Math.abs(b - lo) < Math.abs(a - lo) ? b : a))];
+        zoomToDays(picked[0], picked[picked.length - 1]);
+      }],
+    },
+    plugins: [wheelZoomPlugin(container, days, DAY, { minSpan: 6 * HOUR, reach: DAY - HOUR, api: zoomApi })],
+  };
+  chart = new uPlot(opts, buildData(), container);
+  keepChart(chart, container, () => {
+    destroyed = true;
+    cancelAnimationFrame(frame);
+    clearTimeout(loadTimer);
+  });
 }
 
 function tooltipPlugin(series, colors, fmtX, openIndex, xs) {
@@ -848,6 +1158,88 @@ function tooltipPlugin(series, colors, fmtX, openIndex, xs) {
         tip.style.left = flip ? '' : `${left + 12}px`;
         tip.style.right = flip ? `${u.over.clientWidth - left + 12}px` : '';
         tip.style.top = '8px';
+      },
+    },
+  };
+}
+
+/**
+ * Zoom no eixo X sem trocar o período. Roda do mouse (ou pinça no touchpad) só vale com o
+ * ponteiro em cima do gráfico; depois de clicar nele, + / - / setas / 0 também funcionam.
+ * Fora do gráfico a roda continua rolando a página.
+ */
+function wheelZoomPlugin(container, xs, step, { minSpan = step * 2, reach = 0, api } = {}) {
+  const fullMin = xs[0];
+  const fullMax = xs[xs.length - 1] + (xs.length === 1 ? step : 0);
+  // reach: quanto além do último bucket dá para ir aproximado (as horas do último dia)
+  const limitMax = fullMax + reach;
+  const enabled = xs.length > 2;
+
+  function apply(u, min, max) {
+    const full = fullMax - fullMin;
+    let span = Math.max(minSpan, max - min);
+    if (span >= full) { u.setScale('x', { min: fullMin, max: fullMax }); return; }
+    min = Math.min(Math.max(min, fullMin), limitMax - span);
+    u.setScale('x', { min, max: min + span });
+  }
+  if (api) {
+    api.apply = apply;
+    api.reset = (u) => apply(u, fullMin, fullMax);
+  }
+
+  function zoom(u, factor, anchor) {
+    const { min, max } = u.scales.x;
+    const at = anchor ?? (min + max) / 2;
+    apply(u, at - (at - min) * factor, at + (max - at) * factor);
+  }
+
+  function pan(u, fraction) {
+    const { min, max } = u.scales.x;
+    const shift = (max - min) * fraction;
+    apply(u, min + shift, max + shift);
+  }
+
+  return {
+    hooks: {
+      init: (u) => {
+        if (!enabled) return;
+        container.tabIndex = 0;
+        container.classList.add('chart-zoomable');
+        container.setAttribute('aria-label', 'Gráfico: role o mouse para aproximar; com o gráfico selecionado use + e -, setas e 0');
+
+        u.over.addEventListener('wheel', (e) => {
+          // gesto horizontal do touchpad: desloca; vertical (ou pinça, que chega com ctrlKey): aproxima
+          if (Math.abs(e.deltaX) > Math.abs(e.deltaY)) {
+            e.preventDefault();
+            pan(u, e.deltaX / u.over.clientWidth);
+            return;
+          }
+          if (!e.deltaY) return;
+          e.preventDefault();
+          const rect = u.over.getBoundingClientRect();
+          const anchor = u.posToVal(e.clientX - rect.left, 'x');
+          const intensity = Math.min(1, Math.abs(e.deltaY) / 100);
+          zoom(u, e.deltaY < 0 ? 1 - 0.25 * intensity : 1 + 0.25 * intensity, anchor);
+        }, { passive: false });
+
+        // o uPlot trata o mousedown do arraste; o foco é dado aqui para os atalhos de teclado
+        u.over.addEventListener('mousedown', () => container.focus({ preventScroll: true }));
+
+        // o contêiner sobrevive a cada novo desenho: troca o atalho em vez de acumular
+        if (container.zoomKeys) container.removeEventListener('keydown', container.zoomKeys);
+        container.zoomKeys = (e) => {
+          if (e.ctrlKey || e.metaKey || e.altKey) return;
+          const actions = {
+            '+': () => zoom(u, 0.75), '=': () => zoom(u, 0.75), '-': () => zoom(u, 1.25),
+            ArrowLeft: () => pan(u, -0.2), ArrowRight: () => pan(u, 0.2),
+            0: () => apply(u, fullMin, fullMax), Escape: () => apply(u, fullMin, fullMax),
+          };
+          const act = actions[e.key];
+          if (!act) return;
+          e.preventDefault();
+          act();
+        };
+        container.addEventListener('keydown', container.zoomKeys);
       },
     },
   };

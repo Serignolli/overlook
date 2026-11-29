@@ -55,6 +55,11 @@ public final class Results {
     public record Chart(List<Instant> buckets, Integer openBucketIndex, List<Line> lines) {
     }
 
+    /** Só o gráfico consolidado, com uma linha por projeto (sem top 8): usado pelo zoom por hora. */
+    public record OverviewChart(String scope, RangeInfo range, boolean production, Chart chart, Instant fetchedAt,
+                                boolean stale) {
+    }
+
     public record Overview(String scope, RangeInfo range, boolean production, Cards cards, List<ProjectRow> projects,
                            Chart chart, List<String> warnings, Instant fetchedAt, boolean stale) {
     }
